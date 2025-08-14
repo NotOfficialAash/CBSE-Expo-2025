@@ -1,0 +1,336 @@
+# Neon-HUD Accident Monitor — Streamlit (single-file app)
+# ------------------------------------------------------
+# What this does
+# - Flashy "crazy" neon UI for an accident detection dashboard
+# - Demo/Sandbox mode to simulate accident events with severity/confidence
+# - 10s cancel window, then automatic alerts via SMS/WhatsApp (Twilio)
+# - Incident log with export; minimal map; fake telemetry
+# - Works even without Twilio installed (graceful fallback)
+#
+# How to run
+#   1) pip install streamlit twilio
+#   2) Set environment vars (or Streamlit secrets):
+#        TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM
+#      (Optional) TWILIO_WHATSAPP_FROM (e.g. 'whatsapp:+14155238886')
+#   3) streamlit run app.py
+#
+# Notes
+# - Replace the simulate_* parts with your real YOLO/accel pipeline.
+# - This is a single-file app; drop-in to your project and iterate.
+
+import os
+import time
+import random
+import json
+from datetime import datetime, timedelta
+from typing import List, Dict
+
+import streamlit as st
+
+# Twilio optional import
+try:
+    from twilio.rest import Client as TwilioClient
+    TWILIO_AVAILABLE = True
+except Exception:
+    TWILIO_AVAILABLE = False
+
+# ---------- Page config ----------
+st.set_page_config(
+    page_title="Neon‑HUD Accident Monitor",
+    page_icon="🚨",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ---------- CSS (neon / HUD / pulsing) ----------
+NEON_CSS = """
+<style>
+:root{
+  --c1:#00F0FF; --c2:#FF00E5; --c3:#6E00FF; --ok:#00ffaa; --warn:#ffd000; --bad:#ff0033;
+}
+html, body, [class^="css"]{background: radial-gradient(1200px 600px at 80% -10%, rgba(255,0,229,0.2), transparent),
+                                      radial-gradient(1000px 700px at -10% 110%, rgba(0,240,255,0.15), transparent),
+                                      #0b0b14 !important;}
+
+.neon-card{position:relative; border-radius:24px; padding:18px 22px; background:rgba(10,10,18,0.6);
+  box-shadow: 0 0 0 1px rgba(255,255,255,0.06) inset, 0 0 30px rgba(110,0,255,0.2);
+}
+.neon-ring{width: 260px; height: 260px; border-radius: 50%; margin:auto; position:relative;
+  background: conic-gradient(from 0deg, var(--c1), var(--c2), var(--c3), var(--c1));
+  filter: blur(0.3px) saturate(140%);
+  animation: spin 9s linear infinite;
+}
+.neon-ring::after{content:""; position:absolute; inset:10px; border-radius:50%; background:#0b0b14;
+  box-shadow: 0 0 25px rgba(0,240,255,0.25) inset;
+}
+.pulse{animation:pulse 1.4s ease-in-out infinite;}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{0%{transform:scale(1)}50%{transform:scale(1.03)}100%{transform:scale(1)}}
+
+.badge-live{display:inline-flex; align-items:center; gap:10px; padding:8px 12px; border-radius:999px;
+  background:linear-gradient(90deg, rgba(255,0,51,0.2), rgba(255,0,120,0.2));
+  box-shadow:0 0 12px rgba(255,0,120,0.25);
+  border:1px solid rgba(255,0,120,0.35); color:#fff; font-weight:600; letter-spacing:0.3px;
+}
+.dot{width:10px; height:10px; border-radius:50%; background:var(--bad); box-shadow:0 0 10px var(--bad);}
+
+.metric{
+  font-size: 34px; font-weight: 800; letter-spacing: 0.2px; color:#e9f7ff;
+}
+.metric-sub{opacity:0.7; font-size:13px; letter-spacing:0.4px;}
+
+.big-alert{
+  font-size: 42px; font-weight: 900; text-align:center; color:#fff;
+  text-shadow: 0 0 10px rgba(255,0,0,0.5), 0 0 24px rgba(255,0,180,0.3);
+}
+
+.button-row button{kborder-radius:16px !important}
+
+hr.neon{border:none; height:1px; background:linear-gradient(90deg, transparent, rgba(255,255,255,0.25), transparent); margin:8px 0 16px}
+
+.small{font-size:12px; opacity:0.8}
+</style>
+"""
+
+st.markdown(NEON_CSS, unsafe_allow_html=True)
+
+# ---------- Session state ----------
+if "log" not in st.session_state:
+    st.session_state.log: List[Dict] = []
+if "pending_alert" not in st.session_state:
+    st.session_state.pending_alert = None  # dict with {ts, expires, data}
+
+# ---------- Helpers ----------
+def get_twilio_client():
+    """Create Twilio client from env or streamlit secrets; return None if missing."""
+    # Secrets override env if provided
+    acct = st.secrets.get("TWILIO_ACCOUNT_SID", None) if hasattr(st, "secrets") else None
+    tok = st.secrets.get("TWILIO_AUTH_TOKEN", None) if hasattr(st, "secrets") else None
+    frm = st.secrets.get("TWILIO_FROM", None) if hasattr(st, "secrets") else None
+    wfrm = st.secrets.get("TWILIO_WHATSAPP_FROM", None) if hasattr(st, "secrets") else None
+    acct = acct or os.getenv("TWILIO_ACCOUNT_SID")
+    tok = tok or os.getenv("TWILIO_AUTH_TOKEN")
+    frm = frm or os.getenv("TWILIO_FROM")
+    wfrm = wfrm or os.getenv("TWILIO_WHATSAPP_FROM")
+    if not (TWILIO_AVAILABLE and acct and tok and frm):
+        return None, None, None, None
+    try:
+        return TwilioClient(acct, tok), frm, wfrm, acct
+    except Exception:
+        return None, None, None, None
+
+
+def format_alert_message(data: Dict) -> str:
+    dt = datetime.fromtimestamp(data["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+    loc = data.get("location", {})
+    link = f"https://maps.google.com/?q={loc.get('lat',0)},{loc.get('lon',0)}" if loc else ""
+    return (
+        "Accident Alert!\n"
+        f"Time: {dt}\n"
+        f"Severity: {data.get('severity', 'N/A')}\n"
+        f"Confidence: {int(data.get('confidence',0)*100)}%\n"
+        f"Speed: {data.get('speed','--')} km/h\n"
+        f"Location: {loc.get('lat','--')}, {loc.get('lon','--')}\n{link}\n"
+        "Reply YES if safe / CANCEL to abort."
+    )
+
+
+def send_sms_and_whatsapp(to_list: List[str], body: str, use_whatsapp: bool) -> Dict:
+    client, from_sms, from_wa, acct = get_twilio_client()
+    results = {"sms": [], "whatsapp": []}
+    if not client:
+        results["error"] = "Twilio not configured/installed; simulated send only."
+        # Simulate success to keep UX flowing
+        for to in to_list:
+            results["sms"].append({"to": to, "sid": "SIMULATED"})
+            if use_whatsapp:
+                results["whatsapp"].append({"to": to, "sid": "SIMULATED"})
+        return results
+
+    for to in to_list:
+        try:
+            m = client.messages.create(to=to, from_=from_sms, body=body)
+            results["sms"].append({"to": to, "sid": m.sid})
+        except Exception as e:
+            results["sms"].append({"to": to, "error": str(e)})
+        if use_whatsapp and from_wa:
+            try:
+                wa_to = to if to.startswith("whatsapp:") else f"whatsapp:{to}"
+                m = client.messages.create(to=wa_to, from_=from_wa, body=body)
+                results["whatsapp"].append({"to": wa_to, "sid": m.sid})
+            except Exception as e:
+                results["whatsapp"].append({"to": to, "error": str(e)})
+    return results
+
+
+def simulate_model_reading():
+    """Simulate your YOLO+accelerometer fusion. Return dict with severity, confidence, speed."""
+    # Random but weighted towards "safe" state
+    base = random.random()
+    speed = int(30 + random.random()*70)  # 30–100 km/h
+    # Occasionally trigger high severity
+    if base > 0.92:
+        severity = random.choice(["HIGH", "CRITICAL"]) 
+        confidence = 0.82 + random.random()*0.18
+    elif base > 0.75:
+        severity = "MEDIUM"
+        confidence = 0.55 + random.random()*0.25
+    else:
+        severity = "LOW"
+        confidence = 0.2 + random.random()*0.3
+    return {"severity": severity, "confidence": confidence, "speed": speed}
+
+
+def queue_alert(event: Dict, cancel_secs: int = 10):
+    ts = time.time()
+    st.session_state.pending_alert = {
+        "ts": ts,
+        "expires": ts + cancel_secs,
+        "data": event,
+    }
+
+
+def commit_alert():
+    pending = st.session_state.pending_alert
+    if not pending:
+        return None
+    st.session_state.pending_alert = None
+    entry = {
+        "time": datetime.fromtimestamp(pending["ts"]).strftime("%H:%M:%S"),
+        "severity": pending["data"].get("severity"),
+        "confidence": round(pending["data"].get("confidence", 0), 2),
+        "speed(km/h)": pending["data"].get("speed"),
+        "lat": pending["data"].get("location", {}).get("lat"),
+        "lon": pending["data"].get("location", {}).get("lon"),
+        "contacts": ", ".join(pending["data"].get("recipients", [])),
+        "status": "SENT",
+    }
+    st.session_state.log.insert(0, entry)
+    return entry
+
+
+# ---------- SIDEBAR ----------
+st.sidebar.title("🚨 Neon‑HUD Controls")
+
+mode = st.sidebar.selectbox("Mode", ["Demo (Simulated)", "Manual Trigger"], index=0)
+threshold = st.sidebar.slider("Auto‑send if confidence ≥", 0.5, 0.99, 0.82, 0.01)
+allow_whatsapp = st.sidebar.checkbox("Also send via WhatsApp (Twilio)", value=False)
+
+st.sidebar.markdown("---")
+contacts_raw = st.sidebar.text_input("Emergency Contacts (comma-separated)", "+911234567890, +919876543210")
+contacts = [c.strip() for c in contacts_raw.split(",") if c.strip()]
+
+colA, colB = st.sidebar.columns(2)
+lat = colA.number_input("Latitude", value=12.9716, format="%.6f")
+lon = colB.number_input("Longitude", value=77.5946, format="%.6f")
+
+st.sidebar.markdown("---")
+btn_clear = st.sidebar.button("Clear Incident Log")
+if btn_clear:
+    st.session_state.log = []
+
+# ---------- HEADER ----------
+left, mid, right = st.columns([1,1,1])
+with left:
+    st.markdown("<div class='badge-live'><span class='dot'></span> LIVE MONITORING</div>", unsafe_allow_html=True)
+with mid:
+    st.markdown("<div class='neon-ring pulse'></div>", unsafe_allow_html=True)
+with right:
+    st.markdown("<div class='neon-card'>\n<div class='metric'>Neon‑HUD</div>\n<div class='metric-sub'>Accident Detection Console</div>\n</div>", unsafe_allow_html=True)
+
+st.markdown("<hr class='neon'>", unsafe_allow_html=True)
+
+# ---------- MAIN PANELS ----------
+col1, col2 = st.columns([1.4, 1])
+
+with col1:
+    st.subheader("HUD — Telemetry & Detection")
+    hud = simulate_model_reading() if mode == "Demo (Simulated)" else {"severity": "LOW", "confidence": 0.0, "speed": 0}
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Speed", f"{hud['speed']} km/h")
+    m2.metric("Model Confidence", f"{int(hud['confidence']*100)}%")
+    sev_color = {"LOW":"#00ffaa", "MEDIUM":"#ffd000", "HIGH":"#ff5e00", "CRITICAL":"#ff0033"}.get(hud['severity'], "#fff")
+    m3.markdown(f"<div class='neon-card' style='text-align:center; border:1px solid rgba(255,255,255,0.06)'><div class='metric' style='color:{sev_color}'>Severity: {hud['severity']}</div><div class='metric-sub'>live estimate</div></div>", unsafe_allow_html=True)
+
+    st.caption("Swap in your real YOLO + IMU fusion here; this demo randomizes safe vs risky windows.")
+
+    cA, cB, cC = st.columns([1,1,1])
+    if mode == "Manual Trigger":
+        manual_conf = cA.slider("Manual Confidence", 0.0, 1.0, 0.9, 0.01)
+        manual_sev = cB.selectbox("Manual Severity", ["LOW","MEDIUM","HIGH","CRITICAL"], index=2)
+        manual_speed = cC.number_input("Manual Speed (km/h)", value=60, step=1)
+        hud = {"severity": manual_sev, "confidence": manual_conf, "speed": manual_speed}
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    action_col1, action_col2, action_col3 = st.columns([1,1,1])
+
+    def trigger_event(hdata):
+        event = {
+            "ts": time.time(),
+            "severity": hdata["severity"],
+            "confidence": hdata["confidence"],
+            "speed": hdata["speed"],
+            "location": {"lat": lat, "lon": lon},
+            "recipients": contacts,
+        }
+        queue_alert(event, cancel_secs=10)
+
+    if action_col1.button("Simulate Accident", use_container_width=True):
+        trigger_event({"severity": "CRITICAL", "confidence": 0.95, "speed": hud["speed"]})
+
+    if action_col2.button("Send Test Alert", use_container_width=True):
+        trigger_event(hud)
+
+    if action_col3.button("Export Latest Report", use_container_width=True):
+        if st.session_state.log:
+            report = st.session_state.log[0]
+            fname = f"incident_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            st.download_button("Download JSON", data=json.dumps(report, indent=2), file_name=fname, mime="application/json")
+        else:
+            st.info("No incidents yet. Trigger one to export.")
+
+with col2:
+    st.subheader("Alert & Map")
+    st.map(data={"lat": [lat], "lon": [lon]})
+
+    pending = st.session_state.pending_alert
+    if pending:
+        now = time.time()
+        remaining = int(max(0, pending["expires"] - now))
+        st.markdown(f"<div class='big-alert'>Accident Detected — sending in {remaining}s</div>", unsafe_allow_html=True)
+        cancel = st.button("CANCEL Alert (I'm Safe)", type="primary")
+        if cancel:
+            st.session_state.pending_alert = None
+            st.success("Alert cancelled.")
+        elif now >= pending["expires"]:
+            # Auto-send
+            msg = format_alert_message({**pending["data"], "ts": pending["ts"]})
+            result = send_sms_and_whatsapp(pending["data"].get("recipients", []), msg, allow_whatsapp)
+            entry = commit_alert()
+            if "error" in result:
+                st.warning(result["error"])  # simulated or config issue
+            st.success("Alerts dispatched.")
+            with st.expander("Delivery Result"):
+                st.json(result)
+    else:
+        st.info("No pending alerts. Use Simulate/Send Test Alert.")
+
+    st.markdown("---")
+    st.caption("Twilio status appears here after dispatch. Configure credentials via environment or Streamlit secrets.")
+
+st.markdown("---")
+
+# ---------- INCIDENT LOG ----------
+st.subheader("Incident Log")
+if st.session_state.log:
+    st.dataframe(st.session_state.log, use_container_width=True)
+else:
+    st.caption("No incidents yet.")
+
+# ---------- FOOTER ----------
+st.markdown(
+    "<div class='small'>Tip: In production, connect your actual detection callback to queue_alert(event). "
+    "Use a moving average on confidence and a jerk (Δacceleration) threshold for robustness. </div>",
+    unsafe_allow_html=True,
+)
