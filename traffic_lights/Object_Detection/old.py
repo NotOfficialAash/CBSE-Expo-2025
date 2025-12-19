@@ -52,14 +52,21 @@ def arduino_close():
     set_signal_state("A", red=False, green=False)
     set_signal_state("B", red=False, green=False)
     set_signal_state("C", red=False, green=False)
-# Load video
-capture = cv2.VideoCapture(0)  # Use 0 for webcam
 
-# Define zones
+# Load video
+capture = cv2.VideoCapture("test_rec.mp4")  # Use 0 for webcam
+
+# # Define zones
+# region_points = {
+#     "Zone A": [(10, 10), (600, 10), (600, 840), (10, 840)],
+#     "Zone B": [(610, 10), (800, 10), (800, 840), (610, 840)],
+#     "Zone C": [(810, 10), (1200, 10), (1200, 840), (810, 840)]
+# }
+
 region_points = {
-    "Zone A": [(10, 10), (600, 10), (600, 840), (10, 840)],
-    "Zone B": [(610, 10), (800, 10), (800, 840), (610, 840)],
-    "Zone C": [(810, 10), (1200, 10), (1200, 840), (810, 840)]
+    "Zone A": [(10, 200), (10, 380), (200, 380), (200, 200)],      # Approximate trapezoid/irregular polygon on left
+    "Zone B": [(400, 200), (400, 400), (600, 400), (600, 200)],    # Right side polygon
+    "Zone C": [(250, 40), (390, 40), (390, 200), (250, 200)]       # Optional top side
 }
 
 # Video Writer config
